@@ -76,7 +76,11 @@ class ClaudeCodeProfile(ProviderProfile):
 
 claude_code = ClaudeCodeProfile(
     name="claude-code",
-    aliases=("claude-code-runtime-provider", "claude-code-provider"),
+    # Include "claude-code" itself in aliases so we override the anthropic
+    # plugin's alias mapping (_ALIASES["claude-code"] -> "anthropic"). User
+    # plugins register after bundled ones (last-writer-wins), so this reclaims
+    # the canonical name for our profile.
+    aliases=("claude-code", "claude-code-runtime-provider", "claude-code-provider"),
     api_mode="chat_completions",
     env_vars=(),
     base_url=CLAUDE_CODE_MARKER_BASE_URL,
