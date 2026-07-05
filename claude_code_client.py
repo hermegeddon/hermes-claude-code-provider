@@ -29,6 +29,8 @@ _MARKER_BASE_URL = "claude-code://local"
 # when prompted to. Same pattern as copilot-acp.
 _TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
 
+_FALLBACK_WARNING_KIND = "model_refusal_fallback"
+
 
 def _resolve_claude_bin() -> str:
     return (
@@ -248,7 +250,148 @@ def _build_usage(envelope: dict[str, Any]) -> SimpleNamespace:
     )
 
 
+def _as_dict(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    if hasattr(value, "model_dump"):
+        try:
+            dumped = value.model_dump()
+            if isinstance(dumped, dict):
+                return dumped
+        except Exception:
+            pass
+    data = getattr(value, "__dict__", None)
+    if isinstance(data, dict):
+        return data
+    return {}
+
+
+def _model_name(value: Any) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    data = _as_dict(value)
+    model = data.get("model")
+    if isinstance(model, str) and model.strip():
+        return model.strip()
+    return None
+
+
+def _dedupe_warnings(warnings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[tuple[Any, ...]] = set()
+    deduped: list[dict[str, Any]] = []
+    for warning in warnings:
+        key = (
+            warning.get("kind"),
+            warning.get("original_model"),
+            warning.get("fallback_model"),
+            warning.get("trigger"),
+            warning.get("api_refusal_category"),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(warning)
+    return deduped
+
+
+def _extract_provider_warnings(envelope: dict[str, Any], requested_model: str | None = None) -> list[dict[str, Any]]:
+    """Extract non-fatal provider warnings from a Claude Code JSON envelope.
+
+    Claude Code print/SDK mode can dispatch the requested Fable model and then
+    emit an explicit server-side ``model_refusal_fallback`` event that retries
+    on Opus.  That is not a process error, but it must not be silent: callers
+    should see a visible warning while still receiving the final text.
+    """
+    warnings: list[dict[str, Any]] = []
+    if not isinstance(envelope, dict):
+        return warnings
+
+    requested = requested_model.strip() if isinstance(requested_model, str) and requested_model.strip() else None
+
+    def add_warning(
+        *,
+        original_model: Any = None,
+        fallback_model: Any = None,
+        trigger: Any = None,
+        api_refusal_category: Any = None,
+        message: Any = None,
+        source: str,
+    ) -> None:
+        original = _model_name(original_model) or requested
+        fallback = _model_name(fallback_model)
+        warning = {
+            "kind": _FALLBACK_WARNING_KIND,
+            "source": source,
+        }
+        if original:
+            warning["original_model"] = original
+        if fallback:
+            warning["fallback_model"] = fallback
+        if isinstance(trigger, str) and trigger.strip():
+            warning["trigger"] = trigger.strip()
+        if isinstance(api_refusal_category, str) and api_refusal_category.strip():
+            warning["api_refusal_category"] = api_refusal_category.strip()
+        if isinstance(message, str) and message.strip():
+            warning["message"] = message.strip()
+        warnings.append(warning)
+
+    if envelope.get("subtype") == _FALLBACK_WARNING_KIND:
+        add_warning(
+            original_model=envelope.get("originalModel") or envelope.get("original_model"),
+            fallback_model=envelope.get("fallbackModel") or envelope.get("fallback_model"),
+            trigger=envelope.get("trigger"),
+            api_refusal_category=envelope.get("apiRefusalCategory") or envelope.get("api_refusal_category"),
+            message=envelope.get("result") or envelope.get("message"),
+            source="envelope",
+        )
+
+    block_sources: list[Any] = []
+    for key in ("content_blocks", "contentBlocks", "content"):
+        value = envelope.get(key)
+        if isinstance(value, list):
+            block_sources.extend(value)
+    message_obj = envelope.get("message")
+    if isinstance(message_obj, dict):
+        for key in ("content", "content_blocks", "contentBlocks"):
+            value = message_obj.get(key)
+            if isinstance(value, list):
+                block_sources.extend(value)
+
+    for block in block_sources:
+        block_data = _as_dict(block)
+        if block_data.get("type") != "fallback":
+            continue
+        add_warning(
+            original_model=block_data.get("from"),
+            fallback_model=block_data.get("to"),
+            message=block_data.get("text") or block_data.get("message"),
+            source="content_block",
+        )
+
+    usage_iterations = envelope.get("usage_iterations") or envelope.get("usageIterations")
+    if not isinstance(usage_iterations, list):
+        usage = envelope.get("usage")
+        if isinstance(usage, dict):
+            usage_iterations = usage.get("iterations") or usage.get("usage_iterations")
+    if isinstance(usage_iterations, list):
+        first_model: str | None = requested
+        for item in usage_iterations:
+            item_data = _as_dict(item)
+            model = _model_name(item_data.get("model"))
+            if model and not first_model and item_data.get("type") != "fallback_message":
+                first_model = model
+            if item_data.get("type") == "fallback_message":
+                add_warning(
+                    original_model=first_model,
+                    fallback_model=model,
+                    source="usage_iterations",
+                )
+
+    return _dedupe_warnings(warnings)
+
+
 class _ClaudeCodeChatCompletions:
+
     def __init__(self, client: "ClaudeCodeClient"):
         self._client = client
 
@@ -338,6 +481,11 @@ class ClaudeCodeClient:
         envelope = getattr(self, "_last_envelope", {}) or {}
         usage = _build_usage(envelope)
         cost_usd = envelope.get("total_cost_usd") if isinstance(envelope, dict) else None
+        provider_warnings = (
+            _extract_provider_warnings(envelope, requested_model=model)
+            if isinstance(envelope, dict)
+            else []
+        )
 
         assistant_message = SimpleNamespace(
             content=cleaned_text or None,
@@ -345,6 +493,7 @@ class ClaudeCodeClient:
             reasoning=None,
             reasoning_content=None,
             reasoning_details=None,
+            provider_warnings=provider_warnings or None,
         )
         finish_reason = "tool_calls" if tool_calls else "stop"
         choice = SimpleNamespace(message=assistant_message, finish_reason=finish_reason)
@@ -355,6 +504,7 @@ class ClaudeCodeClient:
             id=f"claude-code-{envelope.get('session_id', 'n/a')}" if isinstance(envelope, dict) else "claude-code",
             _cost_usd=cost_usd,
             _session_id=envelope.get("session_id") if isinstance(envelope, dict) else None,
+            _provider_warnings=provider_warnings or None,
         )
 
         if stream:
@@ -450,6 +600,7 @@ def _completion_to_stream_chunks(completion: SimpleNamespace) -> list[SimpleName
                 delta=SimpleNamespace(
                     content=content,
                     role="assistant",
+                    provider_warnings=getattr(choice.message, "provider_warnings", None),
                 ),
                 finish_reason=None,
             )
@@ -457,6 +608,7 @@ def _completion_to_stream_chunks(completion: SimpleNamespace) -> list[SimpleName
         usage=None,
         model=completion.model,
         id=completion.id,
+        _provider_warnings=getattr(completion, "_provider_warnings", None),
     )
     final_chunk = SimpleNamespace(
         choices=[
@@ -468,5 +620,6 @@ def _completion_to_stream_chunks(completion: SimpleNamespace) -> list[SimpleName
         usage=completion.usage,
         model=completion.model,
         id=completion.id,
+        _provider_warnings=getattr(completion, "_provider_warnings", None),
     )
     return [chunk, final_chunk]

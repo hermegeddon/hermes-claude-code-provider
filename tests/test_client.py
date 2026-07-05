@@ -409,3 +409,277 @@ class TestCompletionToStreamChunks:
         assert len(chunks) == 2
         assert chunks[0].choices[0].delta.content == "Hi"
         assert chunks[1].choices[0].finish_reason == "stop"
+
+    def test_stream_propagates_provider_warnings(self):
+        completion = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content="Hi",
+                        provider_warnings=[{"kind": "model_refusal_fallback", "original_model": "claude-fable-5"}],
+                    ),
+                    finish_reason="stop",
+                )
+            ],
+            usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+            model="haiku",
+            id="test-id",
+            _provider_warnings=[{"kind": "model_refusal_fallback", "original_model": "claude-fable-5"}],
+        )
+        chunks = ccc._completion_to_stream_chunks(completion)
+        assert len(chunks) == 2
+        assert chunks[0].choices[0].delta.provider_warnings is not None
+        assert chunks[0]._provider_warnings is not None
+        assert chunks[1]._provider_warnings is not None
+
+
+# ---------------------------------------------------------------------------
+# Provider warning extraction (model_refusal_fallback surfacing)
+# ---------------------------------------------------------------------------
+
+class TestExtractProviderWarnings:
+    def test_empty_envelope_returns_no_warnings(self):
+        assert ccc._extract_provider_warnings({}) == []
+        assert ccc._extract_provider_warnings({}, requested_model="fable") == []
+
+    def test_non_dict_envelope_is_safe(self):
+        assert ccc._extract_provider_warnings(None) == []  # type: ignore[arg-type]
+        assert ccc._extract_provider_warnings("not a dict") == []  # type: ignore[arg-type]
+
+    def test_envelope_subtype_warning(self):
+        envelope = {
+            "subtype": "model_refusal_fallback",
+            "originalModel": "claude-fable-5",
+            "fallbackModel": "claude-opus-4-8",
+            "trigger": "refused",
+            "apiRefusalCategory": "quota",
+            "result": "fell back to opus",
+        }
+        warnings = ccc._extract_provider_warnings(envelope, requested_model="fable")
+        assert len(warnings) == 1
+        w = warnings[0]
+        assert w["kind"] == "model_refusal_fallback"
+        assert w["source"] == "envelope"
+        assert w["original_model"] == "claude-fable-5"
+        assert w["fallback_model"] == "claude-opus-4-8"
+        assert w["trigger"] == "refused"
+        assert w["api_refusal_category"] == "quota"
+        assert w["message"] == "fell back to opus"
+
+    def test_envelope_subtype_uses_snake_case_keys_too(self):
+        envelope = {
+            "subtype": "model_refusal_fallback",
+            "original_model": "claude-fable-5",
+            "fallback_model": "claude-opus-4-8",
+        }
+        warnings = ccc._extract_provider_warnings(envelope)
+        assert len(warnings) == 1
+        assert warnings[0]["original_model"] == "claude-fable-5"
+        assert warnings[0]["fallback_model"] == "claude-opus-4-8"
+
+    def test_envelope_subtype_falls_back_to_requested_model(self):
+        """When originalModel is absent, requested_model is used as original."""
+        envelope = {
+            "subtype": "model_refusal_fallback",
+            "fallbackModel": "claude-opus-4-8",
+        }
+        warnings = ccc._extract_provider_warnings(envelope, requested_model="claude-fable-5")
+        assert len(warnings) == 1
+        assert warnings[0]["original_model"] == "claude-fable-5"
+        assert warnings[0]["fallback_model"] == "claude-opus-4-8"
+
+    def test_content_block_fallback(self):
+        envelope = {
+            "content_blocks": [
+                {"type": "text", "text": "thinking..."},
+                {"type": "fallback", "from": "claude-fable-5", "to": "claude-opus-4-8", "text": "fell back"},
+            ]
+        }
+        warnings = ccc._extract_provider_warnings(envelope)
+        assert len(warnings) == 1
+        w = warnings[0]
+        assert w["source"] == "content_block"
+        assert w["original_model"] == "claude-fable-5"
+        assert w["fallback_model"] == "claude-opus-4-8"
+        assert w["message"] == "fell back"
+
+    def test_content_block_via_camelcase_key(self):
+        envelope = {
+            "message": {
+                "contentBlocks": [
+                    {"type": "fallback", "from": "fable", "to": "opus"},
+                ]
+            }
+        }
+        warnings = ccc._extract_provider_warnings(envelope, requested_model="fable")
+        assert len(warnings) == 1
+        assert warnings[0]["source"] == "content_block"
+        assert warnings[0]["original_model"] == "fable"
+        assert warnings[0]["fallback_model"] == "opus"
+
+    def test_usage_iterations_fallback_message(self):
+        envelope = {
+            "usage": {
+                "iterations": [
+                    {"model": "claude-fable-5"},
+                    {"type": "fallback_message", "model": "claude-opus-4-8"},
+                ]
+            }
+        }
+        warnings = ccc._extract_provider_warnings(envelope, requested_model="claude-fable-5")
+        assert len(warnings) == 1
+        w = warnings[0]
+        assert w["source"] == "usage_iterations"
+        assert w["original_model"] == "claude-fable-5"
+        assert w["fallback_model"] == "claude-opus-4-8"
+
+    def test_usage_iterations_top_level_key(self):
+        envelope = {
+            "usage_iterations": [
+                {"model": "claude-fable-5"},
+                {"type": "fallback_message", "model": "claude-opus-4-8"},
+            ]
+        }
+        warnings = ccc._extract_provider_warnings(envelope)
+        assert len(warnings) == 1
+        assert warnings[0]["source"] == "usage_iterations"
+
+    def test_same_event_across_shapes_is_deduped(self):
+        """The same fallback surfacing via envelope subtype AND a content block
+        is one logical event: dedup must collapse it to a single warning so the
+        caller doesn't think the model fell back twice."""
+        envelope = {
+            "subtype": "model_refusal_fallback",
+            "originalModel": "claude-fable-5",
+            "fallbackModel": "claude-opus-4-8",
+            "content_blocks": [
+                {"type": "fallback", "from": "claude-fable-5", "to": "claude-opus-4-8"},
+            ],
+        }
+        warnings = ccc._extract_provider_warnings(envelope)
+        assert len(warnings) == 1
+
+    def test_distinct_fallbacks_are_both_kept(self):
+        """Two genuinely different fallback events (different fallback model)
+        must both be reported."""
+        envelope = {
+            "content_blocks": [
+                {"type": "fallback", "from": "claude-fable-5", "to": "claude-opus-4-8"},
+                {"type": "fallback", "from": "claude-fable-5", "to": "claude-sonnet-4-7"},
+            ],
+        }
+        warnings = ccc._extract_provider_warnings(envelope, requested_model="claude-fable-5")
+        assert len(warnings) == 2
+        fallback_models = {w["fallback_model"] for w in warnings}
+        assert fallback_models == {"claude-opus-4-8", "claude-sonnet-4-7"}
+
+    def test_duplicates_are_deduped(self):
+        envelope = {
+            "content_blocks": [
+                {"type": "fallback", "from": "claude-fable-5", "to": "claude-opus-4-8"},
+                {"type": "fallback", "from": "claude-fable-5", "to": "claude-opus-4-8"},
+            ]
+        }
+        warnings = ccc._extract_provider_warnings(envelope, requested_model="claude-fable-5")
+        assert len(warnings) == 1
+
+    def test_empty_string_fields_are_omitted(self):
+        envelope = {
+            "subtype": "model_refusal_fallback",
+            "originalModel": "claude-fable-5",
+            "fallbackModel": "claude-opus-4-8",
+            "trigger": "   ",
+            "apiRefusalCategory": "",
+            "result": "",
+        }
+        warnings = ccc._extract_provider_warnings(envelope)
+        assert len(warnings) == 1
+        w = warnings[0]
+        assert "trigger" not in w
+        assert "api_refusal_category" not in w
+        assert "message" not in w
+
+
+class TestProviderWarningsThreading:
+    """End-to-end: a fallback envelope surfaces as a warning on the completion."""
+
+    def _fallback_envelope(self):
+        return {
+            "type": "result",
+            "is_error": False,
+            "subtype": "model_refusal_fallback",
+            "originalModel": "claude-fable-5",
+            "fallbackModel": "claude-opus-4-8",
+            "result": "I handled it.",
+            "session_id": "s-fb",
+            "total_cost_usd": 0.03,
+            "usage": {"input_tokens": 100, "output_tokens": 10},
+        }
+
+    def test_non_stream_completion_carries_warning(self):
+        client = ccc.ClaudeCodeClient()
+        mock_cp = MagicMock()
+        mock_cp.returncode = 0
+        mock_cp.stdout = json.dumps(self._fallback_envelope())
+        mock_cp.stderr = ""
+
+        with patch("claude_code_client.subprocess.run", return_value=mock_cp):
+            completion = client.chat.completions.create(
+                model="claude-fable-5",
+                messages=[{"role": "user", "content": "hi"}],
+            )
+
+        msg_warnings = completion.choices[0].message.provider_warnings
+        assert msg_warnings is not None
+        assert len(msg_warnings) == 1
+        assert msg_warnings[0]["kind"] == "model_refusal_fallback"
+        assert msg_warnings[0]["original_model"] == "claude-fable-5"
+        assert msg_warnings[0]["fallback_model"] == "claude-opus-4-8"
+        # Same object is mirrored on the completion envelope.
+        assert completion._provider_warnings == msg_warnings
+
+    def test_stream_completion_carries_warning(self):
+        client = ccc.ClaudeCodeClient()
+        mock_cp = MagicMock()
+        mock_cp.returncode = 0
+        mock_cp.stdout = json.dumps(self._fallback_envelope())
+        mock_cp.stderr = ""
+
+        with patch("claude_code_client.subprocess.run", return_value=mock_cp):
+            chunks = client.chat.completions.create(
+                model="claude-fable-5",
+                messages=[{"role": "user", "content": "hi"}],
+                stream=True,
+            )
+
+        assert isinstance(chunks, list)
+        # First chunk carries the warning on the delta.
+        delta_warnings = chunks[0].choices[0].delta.provider_warnings
+        assert delta_warnings is not None
+        assert delta_warnings[0]["kind"] == "model_refusal_fallback"
+        # Both chunks mirror it on the envelope.
+        assert chunks[0]._provider_warnings == delta_warnings
+        assert chunks[1]._provider_warnings == delta_warnings
+
+    def test_clean_envelope_produces_no_warning(self):
+        client = ccc.ClaudeCodeClient()
+        mock_cp = MagicMock()
+        mock_cp.returncode = 0
+        mock_cp.stdout = json.dumps({
+            "type": "result",
+            "is_error": False,
+            "result": "clean answer",
+            "session_id": "s-clean",
+            "total_cost_usd": 0.01,
+            "usage": {"input_tokens": 10, "output_tokens": 5},
+        })
+        mock_cp.stderr = ""
+
+        with patch("claude_code_client.subprocess.run", return_value=mock_cp):
+            completion = client.chat.completions.create(
+                model="haiku",
+                messages=[{"role": "user", "content": "hi"}],
+            )
+
+        assert completion.choices[0].message.provider_warnings is None
+        assert completion._provider_warnings is None
