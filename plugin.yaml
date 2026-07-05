@@ -1,0 +1,8 @@
+name: claude-code-provider
+kind: model-provider
+version: 0.1.0
+description: >
+  Claude Code model provider for Hermes Agent. Routes chat turns through the
+  `claude` CLI binary so models (Fable, Opus, Sonnet, Haiku) ride your Claude
+  Pro/Max subscription instead of per-token API billing.
+author: Janusz Dziurzyński

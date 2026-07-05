@@ -1,0 +1,19 @@
+[project]
+license = { text = "AGPL-3.0-or-later" }
+name = "hermes-claude-code-provider"
+version = "0.1.0"
+description = "Claude Code model provider for Hermes Agent — routes chat turns through the claude CLI binary"
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "Janusz Dziurzyński", email = "janusz@forserial.org" }]
+dependencies = []
+
+[project.entry-points."hermes_agent.plugins"]
+claude-code-provider = "claude_code_provider:register"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
